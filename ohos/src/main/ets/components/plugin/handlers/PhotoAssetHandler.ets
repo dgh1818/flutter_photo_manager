@@ -718,58 +718,17 @@ export class PhotoAssetHandler extends HandlerBase implements MethodCallHandlerB
       predicates: predicates
     };
 
-    let assets = await phAccessHelper.getAssets(fetchOptions);
-    if (assets.getCount() != 0) {
-      return await assets.getFirstObject();
+    const assets = await phAccessHelper.getAssets(fetchOptions);
+    try {
+      return assets.getCount() === 0 ? null : await assets.getFirstObject();
+    } finally {
+      assets.close();
     }
-    return null;
   }
 
   static async isLocallyAvailable(id: string): Promise<Boolean> {
-    if (!(await PermissionHandler.permissionReadCheck())) {
-      return false;
-    }
-    const context = PhotoManagerPlugin.uiContext ?? PhotoManagerPlugin.context;
-    if (!context) {
-      return false;
-    }
-    let phAccessHelper = photoAccessHelper.getPhotoAccessHelper(context);
-    let predicates: dataSharePredicates.DataSharePredicates = new dataSharePredicates.DataSharePredicates();
-    predicates.equalTo(photoAccessHelper.PhotoKeys.URI, id);
-    let fetchOptions: photoAccessHelper.FetchOptions = {
-      fetchColumns: [
-        'uri',
-        'width',
-        'height',
-        'duration',
-        'orientation',
-        'is_favorite',
-        'title',
-        'date_added',
-        'date_modified',
-        'media_type',
-        'size',
-        'position',
-        'subtype',
-        //...Object.keys(photoAccessHelper.PhotoKeys),
-      ],
-      predicates: predicates
-    };
-
-    let assets = await phAccessHelper.getAssets(fetchOptions);
-    if (assets.getCount() == 0) {
-      return false;
-    }
-
-    let asset = await assets.getFirstObject();
-
-    let position = asset.get(photoAccessHelper.PhotoKeys.POSITION) as photoAccessHelper.PositionType;
-    if (position == photoAccessHelper.PositionType.CLOUD) {
-      return false;
-    } else {
-      return true;
-    }
-
+    const asset = await PhotoAssetHandler.getPhotoAsset(id);
+    return asset !== null && asset.get(photoAccessHelper.PhotoKeys.POSITION) !== photoAccessHelper.PositionType.CLOUD;
   }
 }
 
@@ -868,7 +827,8 @@ class FileUtils {
             }
 
             try {
-              await movingPhoto.requestContent(photoAccessHelper.ResourceType.VIDEO_RESOURCE, outputFilePath);
+              await movingPhoto.requestContent(photoAccessHelper.ResourceType.VIDEO_RESOURCE,
+                fileUri.getUriFromPath(outputFilePath));
               if (!result.cancelled) {
                 pmProgressHandler?.notify(1.0, PMProgressState.Success);
               }
