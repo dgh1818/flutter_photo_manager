@@ -67,15 +67,20 @@ class ReadRequest implements MethodResult {
     return true;
   }
 
-  cancel(): void {
+  cancel(timedOut: boolean = false): void {
     if (this.finished) {
       return;
     }
     const onCancel = this.onCancel;
     const cancelNative = this.cancelNative;
     this.cancelled = true;
-    this.progress?.notify(0.0, PMProgressState.Cancel);
-    this.success(null);
+    if (timedOut) {
+      this.progress?.notify(0.0, PMProgressState.Failed);
+      this.error("motion_timeout", "Moving photo mode timed out after 20s", null);
+    } else {
+      this.progress?.notify(0.0, PMProgressState.Cancel);
+      this.success(null);
+    }
     onCancel?.();
     cancelNative?.();
   }
@@ -817,8 +822,15 @@ class FileUtils {
     const ctx = context;
     let fast = false;
     let prepared = false;
-    // Keep the rest of the caller's 30s budget for FAST_MODE and writing the video.
-    const timer = setTimeout(() => fallback("timeout"), 10000);
+    // Each mode gets its own deadline, including requestContent.
+    const modeTimeout = 20000;
+    let timer = setTimeout(() => {
+      if (prepared) {
+        result.cancel(true);
+      } else {
+        fallback("timeout");
+      }
+    }, modeTimeout);
     result.onCancel = () => clearTimeout(timer);
 
     const fallback = (reason: string, code?: number): void => {
@@ -830,6 +842,7 @@ class FileUtils {
       cancel?.();
       pmProgressHandler?.motionStage(reason, code);
       console.error("MovingPhoto: retrying with FAST_MODE: " + reason);
+      timer = setTimeout(() => result.cancel(true), modeTimeout);
       request(photoAccessHelper.DeliveryMode.FAST_MODE);
     };
 
@@ -846,8 +859,8 @@ class FileUtils {
                 return;
               }
               prepared = true;
-              clearTimeout(timer);
               if (!movingPhoto) {
+                clearTimeout(timer);
                 pmProgressHandler?.notify(0.0, PMProgressState.Failed);
                 result.error("live photo error", "moving photo is null", null);
                 return;
@@ -868,6 +881,8 @@ class FileUtils {
                   pmProgressHandler?.notify(0.0, PMProgressState.Failed);
                 }
                 result.error("live photo error", error.message, null);
+              } finally {
+                clearTimeout(timer);
               }
             },
           }
@@ -880,6 +895,7 @@ class FileUtils {
           return;
         }
         prepared = true;
+        clearTimeout(timer);
         pmProgressHandler?.notify(0.0, PMProgressState.Failed);
         result.error("live photo error", (e as BusinessError).message, null);
       }
