@@ -79,15 +79,17 @@ class ReadRequest implements MethodResult {
     cancelNative?.();
   }
 
-  setNativeRequest(context: common.Context, id: string): void {
-    const cancel = (): void => {
-      photoAccessHelper.MediaAssetManager.cancelRequest(context, id)
-        .catch((error: BusinessError): void => {
-          Log.e(TAG, 'cancelRequest failed: ' + error.message);
-        })
-        .finally((): void => this.cleanCancelledOutput());
+  setNativeRequest(context: common.Context, id: string, superseded: boolean = false): void {
+    const cancel = async (): Promise<void> => {
+      try {
+        await photoAccessHelper.MediaAssetManager.cancelRequest(context, id);
+      } catch (e) {
+        Log.e(TAG, 'cancelRequest failed: ' + (e as BusinessError).message);
+      } finally {
+        this.cleanCancelledOutput();
+      }
     };
-    if (this.cancelled) {
+    if (this.cancelled || superseded) {
       cancel();
     } else if (!this.finished) {
       this.cancelNative = cancel;
@@ -810,48 +812,75 @@ class FileUtils {
 
     result.outputPath = outputFilePath;
     pmProgressHandler?.notify(0.0, PMProgressState.Prepare);
-    try {
-      const requestId = await photoAccessHelper.MediaAssetManager.requestMovingPhoto(
-        context,
-        photoAsset,
-        { deliveryMode: photoAccessHelper.DeliveryMode.HIGH_QUALITY_MODE },
-        {
-          onDataPrepared: async (movingPhoto: photoAccessHelper.MovingPhoto) => {
-            if (result.cancelled) {
-              return;
-            }
-            if (!movingPhoto) {
-              pmProgressHandler?.notify(0.0, PMProgressState.Failed);
-              result.error("live photo error", "moving photo is null", null);
-              return;
-            }
+    const ctx = context;
+    let fast = false;
+    let prepared = false;
+    // Keep the rest of the caller's 30s budget for FAST_MODE and writing the video.
+    const timer = setTimeout(() => fallback(), 10000);
+    result.onCancel = () => clearTimeout(timer);
 
-            try {
-              await movingPhoto.requestContent(photoAccessHelper.ResourceType.VIDEO_RESOURCE,
-                fileUri.getUriFromPath(outputFilePath));
-              if (!result.cancelled) {
-                pmProgressHandler?.notify(1.0, PMProgressState.Success);
+    const fallback = (): void => {
+      if (result.cancelled || prepared || fast) return;
+      fast = true;
+      clearTimeout(timer);
+      const cancel = result.cancelNative;
+      result.cancelNative = undefined;
+      cancel?.();
+      console.info("MovingPhoto: retrying with FAST_MODE");
+      request(photoAccessHelper.DeliveryMode.FAST_MODE);
+    };
+
+    const request = async (deliveryMode: photoAccessHelper.DeliveryMode): Promise<void> => {
+      const isFast = deliveryMode === photoAccessHelper.DeliveryMode.FAST_MODE;
+      try {
+        const requestId = await photoAccessHelper.MediaAssetManager.requestMovingPhoto(
+          ctx, photoAsset, { deliveryMode },
+          {
+            onDataPrepared: async (movingPhoto: photoAccessHelper.MovingPhoto) => {
+              if (result.cancelled || prepared || isFast !== fast) return;
+              if (!movingPhoto && !isFast) {
+                fallback();
+                return;
               }
-              result.success(outputFilePath);
-            } catch (e) {
-              let error = e as BusinessError;
-              console.error("requestContent video error: " + error.message);
-              if (!result.cancelled) {
+              prepared = true;
+              clearTimeout(timer);
+              if (!movingPhoto) {
                 pmProgressHandler?.notify(0.0, PMProgressState.Failed);
+                result.error("live photo error", "moving photo is null", null);
+                return;
               }
-              result.error("live photo error", error.message, null);
-            }
-          },
+
+              try {
+                await movingPhoto.requestContent(photoAccessHelper.ResourceType.VIDEO_RESOURCE,
+                  fileUri.getUriFromPath(outputFilePath));
+                if (!result.cancelled) {
+                  pmProgressHandler?.notify(1.0, PMProgressState.Success);
+                }
+                result.success(outputFilePath);
+              } catch (e) {
+                const error = e as BusinessError;
+                console.error("requestContent video error: " + error.message);
+                if (!result.cancelled) {
+                  pmProgressHandler?.notify(0.0, PMProgressState.Failed);
+                }
+                result.error("live photo error", error.message, null);
+              }
+            },
+          }
+        );
+        result.setNativeRequest(ctx, requestId, isFast !== fast);
+      } catch (e) {
+        if (result.cancelled || prepared || isFast !== fast) return;
+        if (!isFast) {
+          fallback();
+          return;
         }
-      );
-      result.setNativeRequest(context, requestId);
-    } catch (e) {
-      let error = e as BusinessError;
-      if (!result.cancelled) {
+        prepared = true;
         pmProgressHandler?.notify(0.0, PMProgressState.Failed);
+        result.error("live photo error", (e as BusinessError).message, null);
       }
-      result.error("live photo error", error.message, null);
-    }
+    };
+    await request(photoAccessHelper.DeliveryMode.HIGH_QUALITY_MODE);
   }
 
   static async fetchOriginAssetFile(context: common.Context | null, result: ReadRequest,
