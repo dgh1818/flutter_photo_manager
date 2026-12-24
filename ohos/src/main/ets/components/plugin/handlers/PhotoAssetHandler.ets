@@ -106,7 +106,10 @@ class ReadRequest implements MethodResult {
     if (!this.cancelled || !this.outputPath) {
       return;
     }
-    const path = this.outputPath;
+    ReadRequest.cleanOutput(this.outputPath);
+  }
+
+  static cleanOutput(path: string): void {
     try {
       fs.unlinkSync(path);
     } catch (_) {
@@ -717,6 +720,7 @@ export class PhotoAssetHandler extends HandlerBase implements MethodCallHandlerB
         'is_favorite',
         'title',
         'date_added',
+        photoAccessHelper.PhotoKeys.DATE_TAKEN,
         'date_modified',
         'media_type',
         'size',
@@ -810,56 +814,53 @@ class FileUtils {
       return;
     }
 
-    const outputFilePath = FileUtils.makeAssetOutputPath("movingPhoto", photoAsset.uri, ".mp4", false);
-    if (!outputFilePath) {
-      pmProgressHandler?.notify(0.0, PMProgressState.Failed);
-      result.error("cache dir error", "cache root is null", null);
-      return;
-    }
-
-    result.outputPath = outputFilePath;
     pmProgressHandler?.notify(0.0, PMProgressState.Prepare);
     const ctx = context;
-    let fast = false;
-    let prepared = false;
-    // Each mode gets its own deadline, including requestContent.
-    const modeTimeout = 20000;
-    let timer = setTimeout(() => {
-      if (prepared) {
-        result.cancel(true);
-      } else {
-        fallback("timeout");
-      }
-    }, modeTimeout);
-    result.onCancel = () => clearTimeout(timer);
-
-    const fallback = (reason: string, code?: number): void => {
-      if (result.cancelled || prepared || fast) return;
-      fast = true;
-      clearTimeout(timer);
-      const cancel = result.cancelNative;
-      result.cancelNative = undefined;
-      cancel?.();
-      pmProgressHandler?.motionStage(reason, code);
-      console.error("MovingPhoto: retrying with FAST_MODE: " + reason);
-      timer = setTimeout(() => result.cancel(true), modeTimeout);
-      request(photoAccessHelper.DeliveryMode.FAST_MODE);
-    };
-
-    const request = async (deliveryMode: photoAccessHelper.DeliveryMode): Promise<void> => {
-      const isFast = deliveryMode === photoAccessHelper.DeliveryMode.FAST_MODE;
+    const taken = PhotoAssetHandler.getAssetMember(photoAsset, photoAccessHelper.PhotoKeys.DATE_TAKEN);
+    const age = Math.floor(Date.now() / 1000) - Number(taken);
+    const recent = age >= 0 && age < 180;
+    pmProgressHandler?.motionStage(recent ? "high" : "fast");
+    const request = async (retry: boolean): Promise<void> => {
+      const high = recent !== retry;
+      const deliveryMode = high ? photoAccessHelper.DeliveryMode.HIGH_QUALITY_MODE :
+        photoAccessHelper.DeliveryMode.FAST_MODE;
+      let prepared = false;
+      let superseded = false;
+      // A late requestContent must never overwrite the retry's file.
+      let outputFilePath: string | null = null;
+      const fallback = (reason: string, code?: number): void => {
+        if (result.cancelled || superseded) return;
+        superseded = true;
+        clearTimeout(timer);
+        const cancel = result.cancelNative;
+        result.cancelNative = undefined;
+        cancel?.();
+        if (outputFilePath) ReadRequest.cleanOutput(outputFilePath);
+        pmProgressHandler?.motionStage(high ? reason : "high_" + reason, code);
+        console.error("MovingPhoto: retrying with " + (high ? "FAST_MODE" : "HIGH_QUALITY_MODE") + ": " + reason);
+        request(true);
+      };
+      // Each mode gets its own deadline, including requestContent.
+      const timer = setTimeout(() => {
+        if (!retry) {
+          fallback("timeout");
+        } else {
+          result.cancel(true);
+        }
+      }, 20000);
+      result.onCancel = () => clearTimeout(timer);
       try {
         const requestId = await photoAccessHelper.MediaAssetManager.requestMovingPhoto(
           ctx, photoAsset, { deliveryMode },
           {
             onDataPrepared: async (movingPhoto: photoAccessHelper.MovingPhoto) => {
-              if (result.cancelled || prepared || isFast !== fast) return;
-              if (!movingPhoto && !isFast) {
-                fallback("empty");
-                return;
-              }
+              if (result.cancelled || prepared || superseded) return;
               prepared = true;
               if (!movingPhoto) {
+                if (!retry) {
+                  fallback("empty");
+                  return;
+                }
                 clearTimeout(timer);
                 pmProgressHandler?.notify(0.0, PMProgressState.Failed);
                 result.error("live photo error", "moving photo is null", null);
@@ -867,19 +868,33 @@ class FileUtils {
               }
 
               try {
+                const path = FileUtils.makeAssetOutputPath("movingPhoto", photoAsset.uri, ".mp4", false);
+                if (!path) throw new Error("cache root is null");
+                outputFilePath = path;
+                result.outputPath = path;
                 pmProgressHandler?.motionStage("export");
                 await movingPhoto.requestContent(photoAccessHelper.ResourceType.VIDEO_RESOURCE,
-                  fileUri.getUriFromPath(outputFilePath));
-                if (!result.cancelled) {
-                  pmProgressHandler?.notify(1.0, PMProgressState.Success);
+                  fileUri.getUriFromPath(path));
+                if (result.cancelled || superseded) {
+                  ReadRequest.cleanOutput(path);
+                  return;
                 }
-                result.success(outputFilePath);
+                if (fs.statSync(path).size === 0) throw new Error("empty motion video");
+                pmProgressHandler?.notify(1.0, PMProgressState.Success);
+                result.success(path);
               } catch (e) {
                 const error = e as BusinessError;
-                console.error("requestContent video error: " + error.message);
-                if (!result.cancelled) {
-                  pmProgressHandler?.notify(0.0, PMProgressState.Failed);
+                if (result.cancelled || superseded) {
+                  if (outputFilePath) ReadRequest.cleanOutput(outputFilePath);
+                  return;
                 }
+                console.error("requestContent video error: " + error.message);
+                if (!retry) {
+                  fallback("error", error.code);
+                  return;
+                }
+                if (outputFilePath) ReadRequest.cleanOutput(outputFilePath);
+                pmProgressHandler?.notify(0.0, PMProgressState.Failed);
                 result.error("live photo error", error.message, null);
               } finally {
                 clearTimeout(timer);
@@ -887,10 +902,10 @@ class FileUtils {
             },
           }
         );
-        result.setNativeRequest(ctx, requestId, isFast !== fast);
+        result.setNativeRequest(ctx, requestId, superseded);
       } catch (e) {
-        if (result.cancelled || prepared || isFast !== fast) return;
-        if (!isFast) {
+        if (result.cancelled || prepared || superseded) return;
+        if (!retry) {
           fallback("error", (e as BusinessError)?.code);
           return;
         }
@@ -900,7 +915,7 @@ class FileUtils {
         result.error("live photo error", (e as BusinessError).message, null);
       }
     };
-    await request(photoAccessHelper.DeliveryMode.HIGH_QUALITY_MODE);
+    await request(false);
   }
 
   static async fetchOriginAssetFile(context: common.Context | null, result: ReadRequest,

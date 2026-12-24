@@ -46,7 +46,7 @@ class PMProgressHandler {
   /// A stream that provides information about the download status and progress of the asset being downloaded.
   Stream<PMProgressState> get stream => _controller.stream;
 
-  /// OHOS reports the reason for retrying in fast mode, then video export.
+  /// OHOS reports the initial mode, retry reason and video export stages.
   final void Function(String reason, int? code)? onMotionStage;
 
   void dispose() {
