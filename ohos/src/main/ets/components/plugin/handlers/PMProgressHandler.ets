@@ -15,6 +15,14 @@ export class PMProgressHandler implements PMProgressHandlerProtocol {
     this.channel = new MethodChannel(binding.getBinaryMessenger(),name);
   }
 
+  motionStage(reason: string, code?: number): void {
+    try {
+      this.channel?.invokeMethod('motionStage', { reason, code: code ?? null });
+    } catch (e) {
+      console.error("MovingPhoto: could not report " + reason);
+    }
+  }
+
   async notify(progress: number, state: PMProgressState) {
     try {
       if(!this.channel) {

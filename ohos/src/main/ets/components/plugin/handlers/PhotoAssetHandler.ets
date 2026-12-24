@@ -3,6 +3,7 @@ import { dataSharePredicates } from '@kit.ArkData';
 import { HandlerBase, MethodCallHandlerBase } from './HandlerBase';
 import PhotoManagerPlugin from '../PhotoManagerPlugin';
 import { MethodResult } from '@ohos/flutter_ohos/src/main/ets/plugin/common/MethodChannel';
+import { FlutterPluginBinding } from '@ohos/flutter_ohos/src/main/ets/embedding/engine/plugins/FlutterPlugin';
 import { MethodCall } from '@ohos/flutter_ohos';
 import { RequestType } from '../types/RequestType';
 import { AlbumHandler } from './AlbumHandler';
@@ -113,14 +114,15 @@ class ReadRequest implements MethodResult {
 }
 
 export class PhotoAssetHandler extends HandlerBase implements MethodCallHandlerBase {
+  binding?: FlutterPluginBinding;
   private readonly reads = new Map<string, Set<ReadRequest>>();
 
   private startRead(call: MethodCall, result: MethodResult): ReadRequest {
     const args: Map<string, ESObject> = call.args;
     const token = args.get('cancelToken') as string;
     const progressIndex = args.get('progressHandler') as number | undefined;
-    const progress = progressIndex === undefined ? undefined :
-      new PMProgressHandler(PhotoManagerPlugin.binding!, progressIndex);
+    const progress = progressIndex === undefined || !this.binding ? undefined :
+      new PMProgressHandler(this.binding, progressIndex);
     const requests = this.reads.get(token) ?? new Set<ReadRequest>();
     const request = new ReadRequest(result, () => {
       requests.delete(request);
@@ -816,17 +818,18 @@ class FileUtils {
     let fast = false;
     let prepared = false;
     // Keep the rest of the caller's 30s budget for FAST_MODE and writing the video.
-    const timer = setTimeout(() => fallback(), 10000);
+    const timer = setTimeout(() => fallback("timeout"), 10000);
     result.onCancel = () => clearTimeout(timer);
 
-    const fallback = (): void => {
+    const fallback = (reason: string, code?: number): void => {
       if (result.cancelled || prepared || fast) return;
       fast = true;
       clearTimeout(timer);
       const cancel = result.cancelNative;
       result.cancelNative = undefined;
       cancel?.();
-      console.info("MovingPhoto: retrying with FAST_MODE");
+      pmProgressHandler?.motionStage(reason, code);
+      console.error("MovingPhoto: retrying with FAST_MODE: " + reason);
       request(photoAccessHelper.DeliveryMode.FAST_MODE);
     };
 
@@ -839,7 +842,7 @@ class FileUtils {
             onDataPrepared: async (movingPhoto: photoAccessHelper.MovingPhoto) => {
               if (result.cancelled || prepared || isFast !== fast) return;
               if (!movingPhoto && !isFast) {
-                fallback();
+                fallback("empty");
                 return;
               }
               prepared = true;
@@ -851,6 +854,7 @@ class FileUtils {
               }
 
               try {
+                pmProgressHandler?.motionStage("export");
                 await movingPhoto.requestContent(photoAccessHelper.ResourceType.VIDEO_RESOURCE,
                   fileUri.getUriFromPath(outputFilePath));
                 if (!result.cancelled) {
@@ -872,7 +876,7 @@ class FileUtils {
       } catch (e) {
         if (result.cancelled || prepared || isFast !== fast) return;
         if (!isFast) {
-          fallback();
+          fallback("error", (e as BusinessError)?.code);
           return;
         }
         prepared = true;

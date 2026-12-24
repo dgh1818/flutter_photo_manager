@@ -18,11 +18,11 @@ import 'enums.dart';
 class PMProgressHandler {
   /// Creates a new [PMProgressHandler] object.
   ///
-  /// Throws an error if used on a platform other than iOS or macOS.
-  PMProgressHandler() : _channelIndex = _incrementalIndex {
+  /// Throws an error if used on a platform other than iOS, macOS or OHOS.
+  PMProgressHandler({this.onMotionStage}) : _channelIndex = _incrementalIndex {
     assert(
       Platform.isIOS || Platform.isMacOS || Platform.isOhos,
-      '$runtimeType should only be used on iOS or macOS.',
+      '$runtimeType should only be used on iOS, macOS or OHOS.',
     );
     _channel = OptionalMethodChannel(
       '${PMConstants.channelPrefix}/progress/$_channelIndex',
@@ -46,12 +46,24 @@ class PMProgressHandler {
   /// A stream that provides information about the download status and progress of the asset being downloaded.
   Stream<PMProgressState> get stream => _controller.stream;
 
+  /// OHOS reports the reason for retrying in fast mode, then video export.
+  final void Function(String reason, int? code)? onMotionStage;
+
+  void dispose() {
+    _channel.setMethodCallHandler(null);
+    unawaited(_controller.close());
+  }
+
   Future<dynamic> _onProgress(MethodCall call) async {
     final Map<dynamic, dynamic>? arguments =
         call.arguments as Map<dynamic, dynamic>?;
     switch (call.method) {
+      case 'motionStage':
+        onMotionStage?.call(
+            arguments!['reason'] as String, arguments['code'] as int?);
+        break;
       case 'notifyProgress':
-        final double progress = arguments!['progress'] as double;
+        final double progress = (arguments!['progress'] as num).toDouble();
         final int stateIndex = arguments['state'] as int;
         final PMRequestState state = PMRequestState.values[stateIndex];
         _controller.add(PMProgressState(progress, state));

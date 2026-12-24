@@ -24,7 +24,6 @@ export default class PhotoManagerPlugin extends HandlerBase implements FlutterPl
   private channel: MethodChannel | null = null;
   private static _context: Context | null = null;
   private static _uiContext: common.UIAbilityContext | null = null;
-  private static _binding:FlutterPluginBinding | null = null;
 
   static get uiContext(): common.UIAbilityContext | null {
     return PhotoManagerPlugin._uiContext;
@@ -36,10 +35,6 @@ export default class PhotoManagerPlugin extends HandlerBase implements FlutterPl
 
   get uiContext(): common.UIAbilityContext | null {
     return PhotoManagerPlugin._uiContext;
-  }
-
-  static get binding(): FlutterPluginBinding | null {
-    return PhotoManagerPlugin._binding;
   }
 
   private static _showLog: boolean = true;
@@ -80,7 +75,7 @@ export default class PhotoManagerPlugin extends HandlerBase implements FlutterPl
     this.channel.setMethodCallHandler(this)
     PhotoManagerPlugin._context = binding.getApplicationContext();
     this.notifyPlugin.onAttachedToEngine(binding);
-    PhotoManagerPlugin._binding = binding;
+    this.photoAssetHandler.binding = binding;
   }
 
   onDetachedFromEngine(binding: FlutterPluginBinding): void {
@@ -88,6 +83,7 @@ export default class PhotoManagerPlugin extends HandlerBase implements FlutterPl
       this.channel.setMethodCallHandler(null)
     }
     this.photoAssetHandler.cancelReads();
+    this.photoAssetHandler.binding = undefined;
     this.notifyPlugin.onDetachedFromEngine(binding);
   }
 
